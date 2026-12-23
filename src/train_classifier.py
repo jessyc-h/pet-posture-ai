@@ -25,9 +25,9 @@ import joblib
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.model_selection import StratifiedGroupKFold, cross_val_predict
 
-from .features import extract_image_features
+from .features import extract_image_features, flip_keypoints_horizontal, is_cropped_closeup
 from .pose_backend import AnimalPoseEstimator
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -71,14 +71,19 @@ def extract_dataset_features(
     data_dir: Path,
     min_visible_kpts: int = 5,
     conf_thr: float = 0.25,
-) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    augment: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
     X: list[np.ndarray] = []
     y: list[int] = []
+    groups: list[int] = []
+    rng = np.random.default_rng(42)
+
     class_dirs = sorted(p for p in data_dir.iterdir() if p.is_dir())
     if not class_dirs:
         raise RuntimeError(f"No class subfolders found inside {data_dir}")
 
     present_classes: list[str] = []
+    sample_group_id = 0
     for cls_dir in class_dirs:
         cls_name = cls_dir.name
         img_paths = [p for p in cls_dir.rglob("*") if p.suffix.lower() in IMAGE_EXTS]
@@ -89,6 +94,7 @@ def extract_dataset_features(
         class_idx = len(present_classes)
         present_classes.append(cls_name)
         kept = 0
+        skipped_closeup = 0
         for img_path in img_paths:
             img_bgr = cv2.imread(str(img_path))
             if img_bgr is None:
@@ -100,25 +106,58 @@ def extract_dataset_features(
 
             # Pick the highest-confidence animal in the training image
             best = max(detections, key=lambda d: d.det_conf)
+            if is_cropped_closeup(best.keypoints, best.img_shape, conf_thr=max(conf_thr, 0.30)):
+                skipped_closeup += 1
+                continue
+
             feat, meta = extract_image_features(best.keypoints, bbox_xyxy=best.bbox_xyxy, conf_thr=conf_thr)
             if meta["visible_count"] < min_visible_kpts:
                 continue
 
+            gid = sample_group_id
+            sample_group_id += 1
             X.append(feat)
             y.append(class_idx)
+            groups.append(gid)
+
+            if augment:
+                img_w = best.img_shape[1] if best.img_shape[1] > 0 else img_bgr.shape[1]
+                # 1) Horizontally flipped mirror sample (keeps left/right symmetry)
+                fkpts, fbbox = flip_keypoints_horizontal(best.keypoints, best.bbox_xyxy, img_w)
+                ff, _ = extract_image_features(fkpts, bbox_xyxy=fbbox, conf_thr=conf_thr)
+                X.append(ff)
+                y.append(class_idx)
+                groups.append(gid)
+
+                # 2) Slight keypoint jitter (improves robustness to minor pose noise)
+                jitter = best.keypoints.copy()
+                noise_std = max(meta["scale"] * 0.02, 1.0)
+                jitter[:, :2] += rng.normal(0.0, noise_std, size=(jitter.shape[0], 2)).astype(np.float32)
+                jf, _ = extract_image_features(jitter, bbox_xyxy=best.bbox_xyxy, conf_thr=conf_thr)
+                X.append(jf)
+                y.append(class_idx)
+                groups.append(gid)
+
             kept += 1
 
-        print(f"[INFO] {cls_name}: kept {kept}/{len(img_paths)} images with >= {min_visible_kpts} keypoints")
+        extra = f" (skipped {skipped_closeup} close-ups)" if skipped_closeup else ""
+        print(f"[INFO] {cls_name}: kept {kept}/{len(img_paths)} images{extra}")
 
     if not X:
         raise RuntimeError("No valid training samples extracted. Check your pose backend and image folders.")
 
-    return np.stack(X, axis=0), np.asarray(y, dtype=np.int64), present_classes
+    return (
+        np.stack(X, axis=0),
+        np.asarray(y, dtype=np.int64),
+        np.asarray(groups, dtype=np.int64),
+        present_classes,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train posture classifier from 17 animal keypoints.")
     parser.add_argument("--pose-backend", choices=["rtmlib", "yolo"], default="rtmlib")
+    parser.add_argument("--rtmlib-mode", choices=["lightweight", "balanced", "performance"], default="performance")
     parser.add_argument("--pose-model", type=Path, default=None, help="Required only for --pose-backend yolo")
     parser.add_argument("--device", type=str, default="cpu", help="cpu or cuda")
     parser.add_argument("--data-dir", type=Path, required=True, help="Folder with posture class subfolders")
@@ -127,16 +166,23 @@ def main() -> None:
     parser.add_argument("--min-visible-kpts", type=int, default=5)
     parser.add_argument("--conf-thr", type=float, default=0.25)
     parser.add_argument("--unknown-prob-thr", type=float, default=0.55)
+    parser.add_argument("--no-augment", action="store_true", help="Disable flip & jitter augmentation")
     args = parser.parse_args()
 
     estimator = AnimalPoseEstimator(
         backend=args.pose_backend,
         pose_model=args.pose_model,
         device=args.device,
+        rtmlib_mode=args.rtmlib_mode,
+        detect_species=False,
     )
 
-    X, y, present_classes = extract_dataset_features(
-        estimator, args.data_dir, min_visible_kpts=args.min_visible_kpts, conf_thr=args.conf_thr
+    X, y, groups, present_classes = extract_dataset_features(
+        estimator,
+        args.data_dir,
+        min_visible_kpts=args.min_visible_kpts,
+        conf_thr=args.conf_thr,
+        augment=not args.no_augment,
     )
 
     unique_labels = sorted(set(y.tolist()))
@@ -147,15 +193,26 @@ def main() -> None:
     y_mapped = np.asarray([remap[int(v)] for v in y], dtype=np.int64)
 
     clf = build_classifier(args.model_type)
-    min_per_class = int(np.min(np.bincount(y_mapped)))
-    n_splits = min(5, min_per_class)
+    # Count unique original images per class for honest group-stratified CV
+    orig_per_class = [len(set(groups[y_mapped == c].tolist())) for c in range(len(label_names))]
+    n_splits = min(5, min(orig_per_class))
     if n_splits >= 2:
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
-        preds = cross_val_predict(clf, X, y_mapped, cv=cv)
-        print("\n=== Cross-Validation Report ===")
-        print(classification_report(y_mapped, preds, target_names=label_names, digits=3))
+        cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=42)
+        preds = cross_val_predict(clf, X, y_mapped, cv=cv, groups=groups)
+        # Report metrics on original (first) sample of each image group so numbers aren't inflated
+        seen_g: set[int] = set()
+        orig_mask = []
+        for g in groups.tolist():
+            if g not in seen_g:
+                seen_g.add(g)
+                orig_mask.append(True)
+            else:
+                orig_mask.append(False)
+        orig_mask_arr = np.asarray(orig_mask, dtype=bool)
+        print("\n=== Cross-Validation Report (honest, grouped by image) ===")
+        print(classification_report(y_mapped[orig_mask_arr], preds[orig_mask_arr], target_names=label_names, digits=3))
         print("Confusion Matrix (rows=true, cols=pred):")
-        print(confusion_matrix(y_mapped, preds))
+        print(confusion_matrix(y_mapped[orig_mask_arr], preds[orig_mask_arr]))
     else:
         print("[WARN] Too few samples per class for cross-validation; fitting directly.")
 
@@ -168,6 +225,7 @@ def main() -> None:
         "min_visible_kpts": args.min_visible_kpts,
         "unknown_prob_thr": args.unknown_prob_thr,
         "pose_backend": args.pose_backend,
+        "rtmlib_mode": args.rtmlib_mode,
     }
     joblib.dump(bundle, args.out_model)
     print(f"\n[OK] Saved posture classifier bundle to {args.out_model}")

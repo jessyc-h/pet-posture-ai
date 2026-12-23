@@ -16,7 +16,7 @@ import cv2
 import joblib
 import numpy as np
 
-from .features import extract_image_features
+from .features import extract_image_features, is_cropped_closeup
 from .pose_backend import AnimalPoseEstimator
 from .schema import SKELETON_EDGES, UNKNOWN_LABEL
 
@@ -27,11 +27,15 @@ def predict_posture(
     kpts: np.ndarray,
     bbox_xyxy: np.ndarray,
     bundle: dict,
+    img_shape: tuple[int, int] = (0, 0),
 ) -> tuple[str, float]:
-    """Predict posture label + confidence, falling back to `unknown` when uncertain."""
+    """Predict posture label + confidence, falling back to `unknown` when uncertain or cropped."""
     conf_thr = float(bundle.get("conf_thr", 0.25))
     min_vis = int(bundle.get("min_visible_kpts", 5))
     prob_thr = float(bundle.get("unknown_prob_thr", 0.55))
+
+    if is_cropped_closeup(kpts, img_shape, conf_thr=max(conf_thr, 0.30)):
+        return UNKNOWN_LABEL, 0.0
 
     feat, meta = extract_image_features(kpts, bbox_xyxy=bbox_xyxy, conf_thr=conf_thr)
     if meta["visible_count"] < min_vis:
@@ -85,6 +89,7 @@ def draw_prediction(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Predict cat/dog posture from 17 keypoints.")
     parser.add_argument("--pose-backend", choices=["rtmlib", "yolo"], default="rtmlib")
+    parser.add_argument("--rtmlib-mode", choices=["lightweight", "balanced", "performance"], default=None)
     parser.add_argument("--pose-model", type=Path, default=None, help="Required only for --pose-backend yolo")
     parser.add_argument("--clf-model", type=Path, default=None, help="Path to trained posture_clf.joblib")
     parser.add_argument("--skeleton-only", action="store_true", help="Draw 17 keypoints without posture classifier")
@@ -96,12 +101,14 @@ def main() -> None:
     if not args.skeleton_only and args.clf_model is None:
         parser.error("Provide --clf-model models/posture_clf.joblib, or pass --skeleton-only to test keypoints.")
 
+    bundle = joblib.load(args.clf_model) if args.clf_model else None
+    rtmlib_mode = args.rtmlib_mode or (bundle.get("rtmlib_mode", "performance") if bundle else "performance")
     estimator = AnimalPoseEstimator(
         backend=args.pose_backend,
         pose_model=args.pose_model,
         device=args.device,
+        rtmlib_mode=rtmlib_mode,
     )
-    bundle = joblib.load(args.clf_model) if args.clf_model else None
     conf_thr = float(bundle.get("conf_thr", 0.25)) if bundle else 0.25
 
     sources = (
@@ -127,9 +134,9 @@ def main() -> None:
                 print(f"{img_path.name}: detected {vis_cnt}/17 keypoints")
                 draw_prediction(img, det.bbox_xyxy, det.keypoints, label_text, is_unknown=False, conf_thr=conf_thr)
             else:
-                posture, prob = predict_posture(det.keypoints, det.bbox_xyxy, bundle)
+                posture, prob = predict_posture(det.keypoints, det.bbox_xyxy, bundle, img_shape=det.img_shape)
                 label_text = f"{det.species}: {posture} ({prob:.2f})"
-                print(f"{img_path.name}: {posture} (prob={prob:.2f})")
+                print(f"{img_path.name} [{det.species}]: {posture} (prob={prob:.2f})")
                 draw_prediction(
                     img,
                     det.bbox_xyxy,

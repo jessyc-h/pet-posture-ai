@@ -14,13 +14,29 @@ import numpy as np
 
 from .schema import NUM_KEYPOINTS, SPECIES_CLASSES
 
+COCO_PET_CLASSES = {15: "cat", 16: "dog"}
+
+
+def _box_iou(a: np.ndarray, b: np.ndarray) -> float:
+    x1 = max(float(a[0]), float(b[0]))
+    y1 = max(float(a[1]), float(b[1]))
+    x2 = min(float(a[2]), float(b[2]))
+    y2 = min(float(a[3]), float(b[3]))
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a[2] - a[0])) * max(0.0, float(a[3] - a[1]))
+    area_b = max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1]))
+    return inter / max(area_a + area_b - inter, 1e-6)
+
 
 @dataclass
 class PoseDetection:
     bbox_xyxy: np.ndarray   # shape (4,) float32
     keypoints: np.ndarray   # shape (17, 3) float32 -> (x, y, conf)
-    species: str            # 'cat', 'dog', or 'animal'
+    species: str            # 'cat', 'dog', or 'pet'
     det_conf: float
+    img_shape: tuple[int, int] = (0, 0)  # (height, width)
 
 
 class AnimalPoseEstimator:
@@ -32,9 +48,11 @@ class AnimalPoseEstimator:
         pose_model: Path | str | None = None,
         device: str = "cpu",
         rtmlib_mode: str = "balanced",
+        detect_species: bool = True,
     ) -> None:
         self.backend = backend.lower()
         self.device = device
+        self.species_detector = None
 
         if self.backend == "rtmlib":
             try:
@@ -48,6 +66,10 @@ class AnimalPoseEstimator:
                 backend="onnxruntime",
                 device=device,
             )
+            if detect_species:
+                from ultralytics import YOLO
+
+                self.species_detector = YOLO("yolo11n.pt")
         elif self.backend == "yolo":
             if not pose_model:
                 raise ValueError("--pose-model is required when --pose-backend=yolo")
@@ -67,6 +89,19 @@ class AnimalPoseEstimator:
         if keypoints is None or len(keypoints) == 0:
             return []
 
+        # Optional YOLO cat/dog detection to label each skeleton and filter out background junk
+        species_boxes: list[tuple[np.ndarray, str]] = []
+        if self.species_detector is not None:
+            sp_res = self.species_detector.predict(
+                img_bgr, classes=list(COCO_PET_CLASSES.keys()), conf=0.25, verbose=False
+            )
+            if sp_res and sp_res[0].boxes is not None and len(sp_res[0].boxes) > 0:
+                for b in sp_res[0].boxes:
+                    xyxy = b.xyxy[0].cpu().numpy().astype(np.float32)
+                    cls_name = COCO_PET_CLASSES.get(int(b.cls[0].item()), "pet")
+                    species_boxes.append((xyxy, cls_name))
+
+        img_h, img_w = img_bgr.shape[:2]
         detections: list[PoseDetection] = []
         for i in range(len(keypoints)):
             kxy = np.asarray(keypoints[i], dtype=np.float32)
@@ -80,14 +115,29 @@ class AnimalPoseEstimator:
                 xs, ys = kxy[vis, 0], kxy[vis, 1]
                 bbox = np.asarray([xs.min(), ys.min(), xs.max(), ys.max()], dtype=np.float32)
             else:
-                bbox = np.asarray([0.0, 0.0, float(img_bgr.shape[1]), float(img_bgr.shape[0])], dtype=np.float32)
+                bbox = np.asarray([0.0, 0.0, float(img_w), float(img_h)], dtype=np.float32)
+
+            species = "pet"
+            if self.species_detector is not None:
+                best_iou = 0.15
+                matched = False
+                for sp_box, sp_name in species_boxes:
+                    iou = _box_iou(bbox, sp_box)
+                    if iou > best_iou:
+                        best_iou = iou
+                        species = sp_name
+                        matched = True
+                # Drop non-cat/dog background false positives (e.g. car wheels, furniture)
+                if not matched:
+                    continue
 
             detections.append(
                 PoseDetection(
                     bbox_xyxy=bbox,
                     keypoints=kpts,
-                    species="pet",
+                    species=species,
                     det_conf=float(np.mean(ksc)),
+                    img_shape=(img_h, img_w),
                 )
             )
         return detections
@@ -112,6 +162,7 @@ class AnimalPoseEstimator:
                     keypoints=kpts,
                     species=SPECIES_CLASSES.get(cls_id, "pet"),
                     det_conf=det_conf,
+                    img_shape=(img_bgr.shape[0], img_bgr.shape[1]),
                 )
             )
         return detections

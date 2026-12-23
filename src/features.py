@@ -10,9 +10,51 @@ from __future__ import annotations
 import math
 import numpy as np
 
-from .schema import KPT_IDX, NUM_KEYPOINTS
+from .schema import FLIP_IDX, KPT_IDX, NUM_KEYPOINTS
 
 EPS = 1e-6
+
+LOWER_BODY_KPTS = [
+    KPT_IDX["left_front_paw"],
+    KPT_IDX["right_front_paw"],
+    KPT_IDX["left_hip"],
+    KPT_IDX["right_hip"],
+    KPT_IDX["left_knee"],
+    KPT_IDX["right_knee"],
+    KPT_IDX["left_back_paw"],
+    KPT_IDX["right_back_paw"],
+]
+
+
+def is_cropped_closeup(
+    kpts: np.ndarray,
+    img_shape: tuple[int, int],
+    conf_thr: float = 0.30,
+) -> bool:
+    """Return True if fewer than 2 lower-body/leg joints are genuinely inside the frame."""
+    img_h = img_shape[0]
+    if img_h <= 0:
+        return False
+    bottom_border = img_h * 0.95
+    in_frame_lower = sum(
+        1 for idx in LOWER_BODY_KPTS if kpts[idx, 2] >= conf_thr and kpts[idx, 1] < bottom_border
+    )
+    return in_frame_lower < 2
+
+
+def flip_keypoints_horizontal(
+    kpts: np.ndarray,
+    bbox_xyxy: np.ndarray,
+    img_w: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Mirror (17, 3) keypoints and bbox horizontally and swap left/right joint indices."""
+    flipped = kpts.copy()
+    flipped[:, 0] = float(img_w) - flipped[:, 0]
+    flipped = flipped[FLIP_IDX]
+
+    x1, y1, x2, y2 = [float(v) for v in bbox_xyxy]
+    flipped_bbox = np.asarray([float(img_w) - x2, y1, float(img_w) - x1, y2], dtype=np.float32)
+    return flipped, flipped_bbox
 
 
 def _valid(kpts: np.ndarray, idx: int, conf_thr: float) -> bool:
