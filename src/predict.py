@@ -19,6 +19,7 @@ import numpy as np
 from .features import extract_image_features, is_cropped_closeup
 from .pose_backend import AnimalPoseEstimator
 from .schema import SKELETON_EDGES, UNKNOWN_LABEL
+from .visual_features import DINOv2Extractor
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -28,11 +29,13 @@ def predict_posture(
     bbox_xyxy: np.ndarray,
     bundle: dict,
     img_shape: tuple[int, int] = (0, 0),
+    img_bgr: np.ndarray | None = None,
+    visual_extractor: DINOv2Extractor | None = None,
 ) -> tuple[str, float]:
     """Predict posture label + confidence, falling back to `unknown` when uncertain or cropped."""
     conf_thr = float(bundle.get("conf_thr", 0.25))
     min_vis = int(bundle.get("min_visible_kpts", 5))
-    prob_thr = float(bundle.get("unknown_prob_thr", 0.55))
+    prob_thr = float(bundle.get("unknown_prob_thr", 0.45))
 
     if is_cropped_closeup(kpts, img_shape, conf_thr=max(conf_thr, 0.30)):
         return UNKNOWN_LABEL, 0.0
@@ -40,6 +43,12 @@ def predict_posture(
     feat, meta = extract_image_features(kpts, bbox_xyxy=bbox_xyxy, conf_thr=conf_thr)
     if meta["visible_count"] < min_vis:
         return UNKNOWN_LABEL, 0.0
+
+    if bundle.get("use_visual", False):
+        if visual_extractor is None or img_bgr is None:
+            raise ValueError("Hybrid model requires img_bgr and visual_extractor.")
+        vis_emb = visual_extractor.extract(img_bgr, bbox_xyxy, flip=False)
+        feat = np.concatenate([feat, vis_emb], axis=0)
 
     clf = bundle["classifier"]
     class_names: list[str] = bundle["class_names"]
@@ -109,6 +118,11 @@ def main() -> None:
         device=args.device,
         rtmlib_mode=rtmlib_mode,
     )
+    visual_extractor = (
+        DINOv2Extractor(model_id=bundle.get("visual_model_id", "facebook/dinov2-small"), device=args.device)
+        if (bundle and bundle.get("use_visual", False))
+        else None
+    )
     conf_thr = float(bundle.get("conf_thr", 0.25)) if bundle else 0.25
 
     sources = (
@@ -134,7 +148,14 @@ def main() -> None:
                 print(f"{img_path.name}: detected {vis_cnt}/17 keypoints")
                 draw_prediction(img, det.bbox_xyxy, det.keypoints, label_text, is_unknown=False, conf_thr=conf_thr)
             else:
-                posture, prob = predict_posture(det.keypoints, det.bbox_xyxy, bundle, img_shape=det.img_shape)
+                posture, prob = predict_posture(
+                    det.keypoints,
+                    det.bbox_xyxy,
+                    bundle,
+                    img_shape=det.img_shape,
+                    img_bgr=img,
+                    visual_extractor=visual_extractor,
+                )
                 label_text = f"{det.species}: {posture} ({prob:.2f})"
                 print(f"{img_path.name} [{det.species}]: {posture} (prob={prob:.2f})")
                 draw_prediction(

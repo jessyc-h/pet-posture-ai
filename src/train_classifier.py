@@ -24,16 +24,36 @@ import cv2
 import joblib
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.model_selection import StratifiedGroupKFold, cross_val_predict
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from .features import extract_image_features, flip_keypoints_horizontal, is_cropped_closeup
 from .pose_backend import AnimalPoseEstimator
+from .visual_features import DINOv2Extractor
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
 def build_classifier(model_type: str):
+    if model_type == "lr":
+        return Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    LogisticRegression(
+                        C=0.5,
+                        max_iter=1000,
+                        class_weight="balanced",
+                        random_state=42,
+                    ),
+                ),
+            ]
+        )
+
     if model_type == "xgb":
         try:
             from xgboost import XGBClassifier
@@ -69,6 +89,7 @@ def build_classifier(model_type: str):
 def extract_dataset_features(
     estimator: AnimalPoseEstimator,
     data_dir: Path,
+    visual_extractor: DINOv2Extractor | None = None,
     min_visible_kpts: int = 5,
     conf_thr: float = 0.25,
     augment: bool = True,
@@ -114,9 +135,12 @@ def extract_dataset_features(
             if meta["visible_count"] < min_visible_kpts:
                 continue
 
+            vis_emb = visual_extractor.extract(img_bgr, best.bbox_xyxy, flip=False) if visual_extractor else None
+            full_feat = np.concatenate([feat, vis_emb], axis=0) if vis_emb is not None else feat
+
             gid = sample_group_id
             sample_group_id += 1
-            X.append(feat)
+            X.append(full_feat)
             y.append(class_idx)
             groups.append(gid)
 
@@ -125,7 +149,8 @@ def extract_dataset_features(
                 # 1) Horizontally flipped mirror sample (keeps left/right symmetry)
                 fkpts, fbbox = flip_keypoints_horizontal(best.keypoints, best.bbox_xyxy, img_w)
                 ff, _ = extract_image_features(fkpts, bbox_xyxy=fbbox, conf_thr=conf_thr)
-                X.append(ff)
+                fvis = visual_extractor.extract(img_bgr, best.bbox_xyxy, flip=True) if visual_extractor else None
+                X.append(np.concatenate([ff, fvis], axis=0) if fvis is not None else ff)
                 y.append(class_idx)
                 groups.append(gid)
 
@@ -134,7 +159,7 @@ def extract_dataset_features(
                 noise_std = max(meta["scale"] * 0.02, 1.0)
                 jitter[:, :2] += rng.normal(0.0, noise_std, size=(jitter.shape[0], 2)).astype(np.float32)
                 jf, _ = extract_image_features(jitter, bbox_xyxy=best.bbox_xyxy, conf_thr=conf_thr)
-                X.append(jf)
+                X.append(np.concatenate([jf, vis_emb], axis=0) if vis_emb is not None else jf)
                 y.append(class_idx)
                 groups.append(gid)
 
@@ -155,17 +180,19 @@ def extract_dataset_features(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train posture classifier from 17 animal keypoints.")
+    parser = argparse.ArgumentParser(description="Train Hybrid (Keypoints + DINOv2) posture classifier.")
     parser.add_argument("--pose-backend", choices=["rtmlib", "yolo"], default="rtmlib")
     parser.add_argument("--rtmlib-mode", choices=["lightweight", "balanced", "performance"], default="balanced")
     parser.add_argument("--pose-model", type=Path, default=None, help="Required only for --pose-backend yolo")
     parser.add_argument("--device", type=str, default="cpu", help="cpu or cuda")
     parser.add_argument("--data-dir", type=Path, required=True, help="Folder with posture class subfolders")
     parser.add_argument("--out-model", type=Path, default=Path("models/posture_clf.joblib"))
-    parser.add_argument("--model-type", choices=["xgb", "hgb", "rf"], default="xgb")
+    parser.add_argument("--model-type", choices=["lr", "xgb", "hgb", "rf"], default="lr")
+    parser.add_argument("--visual-model", type=str, default="facebook/dinov2-small")
+    parser.add_argument("--no-visual", action="store_true", help="Disable DINOv2 visual features (keypoints only)")
     parser.add_argument("--min-visible-kpts", type=int, default=5)
     parser.add_argument("--conf-thr", type=float, default=0.25)
-    parser.add_argument("--unknown-prob-thr", type=float, default=0.55)
+    parser.add_argument("--unknown-prob-thr", type=float, default=0.45)
     parser.add_argument("--no-augment", action="store_true", help="Disable flip & jitter augmentation")
     args = parser.parse_args()
 
@@ -176,10 +203,14 @@ def main() -> None:
         rtmlib_mode=args.rtmlib_mode,
         detect_species=False,
     )
+    visual_extractor = (
+        None if args.no_visual else DINOv2Extractor(model_id=args.visual_model, device=args.device)
+    )
 
     X, y, groups, present_classes = extract_dataset_features(
         estimator,
         args.data_dir,
+        visual_extractor=visual_extractor,
         min_visible_kpts=args.min_visible_kpts,
         conf_thr=args.conf_thr,
         augment=not args.no_augment,
@@ -226,9 +257,11 @@ def main() -> None:
         "unknown_prob_thr": args.unknown_prob_thr,
         "pose_backend": args.pose_backend,
         "rtmlib_mode": args.rtmlib_mode,
+        "use_visual": not args.no_visual,
+        "visual_model_id": args.visual_model if not args.no_visual else None,
     }
     joblib.dump(bundle, args.out_model)
-    print(f"\n[OK] Saved posture classifier bundle to {args.out_model}")
+    print(f"\n[OK] Saved Hybrid posture classifier bundle to {args.out_model}")
 
 
 if __name__ == "__main__":
