@@ -1,8 +1,9 @@
-"""Unified pose estimation backend returning 17 AP-10K keypoints per detected animal.
+"""Unified pose estimation backend returning 17 AP-10K keypoints per detected cat/dog.
 
-Supports:
-  - 'rtmlib': Pretrained AP-10K animal pose via ONNXRuntime (fast on CPU, zero pose training).
-  - 'yolo':   Custom-trained 17-keypoint YOLO-Pose (.pt) model.
+Default runtime stack is 100% Apache-2.0 / MIT / BSD (commercial-friendly, no AGPL):
+  - Pose:    rtmlib `Animal` (AP-10K 17-keypoint ONNXRuntime)
+  - Species: PekingU/rtdetr_r18vd (Apache-2.0 RT-DETR) to label 'cat' vs 'dog' and
+             filter out non-pet background detections.
 """
 
 from __future__ import annotations
@@ -10,11 +11,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
+from PIL import Image
 
 from .schema import NUM_KEYPOINTS, SPECIES_CLASSES
 
-COCO_PET_CLASSES = {15: "cat", 16: "dog"}
+PET_LABELS = {"cat", "dog"}
 
 
 def _box_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -30,6 +33,42 @@ def _box_iou(a: np.ndarray, b: np.ndarray) -> float:
     return inter / max(area_a + area_b - inter, 1e-6)
 
 
+class RTDETRPetDetector:
+    """Apache-2.0 cat/dog object detector using PekingU/rtdetr_r18vd."""
+
+    def __init__(self, model_id: str = "PekingU/rtdetr_r18vd", device: str = "cpu") -> None:
+        import torch
+        from transformers import AutoImageProcessor, AutoModelForObjectDetection
+
+        self.torch = torch
+        self.device = device
+        self.processor = AutoImageProcessor.from_pretrained(model_id)
+        self.model = AutoModelForObjectDetection.from_pretrained(model_id).to(device)
+        self.model.eval()
+
+    def detect_pets(self, img_bgr: np.ndarray, conf_thr: float = 0.35) -> list[tuple[np.ndarray, str]]:
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(img_rgb)
+        inputs = self.processor(images=pil_img, return_tensors="pt").to(self.device)
+
+        with self.torch.no_grad():
+            outputs = self.model(**inputs)
+
+        target_sizes = self.torch.tensor([[img_bgr.shape[0], img_bgr.shape[1]]], device=self.device)
+        results = self.processor.post_process_object_detection(
+            outputs, target_sizes=target_sizes, threshold=conf_thr
+        )[0]
+
+        pets: list[tuple[np.ndarray, str]] = []
+        id2label = self.model.config.id2label
+        for label_t, box_t in zip(results["labels"], results["boxes"]):
+            label = str(id2label[int(label_t.item())]).lower()
+            if label in PET_LABELS:
+                xyxy = box_t.detach().cpu().numpy().astype(np.float32)
+                pets.append((xyxy, label))
+        return pets
+
+
 @dataclass
 class PoseDetection:
     bbox_xyxy: np.ndarray   # shape (4,) float32
@@ -40,7 +79,7 @@ class PoseDetection:
 
 
 class AnimalPoseEstimator:
-    """Wrapper around either rtmlib (pretrained AP-10K) or custom YOLO-Pose."""
+    """Wrapper around rtmlib (pretrained AP-10K, Apache-2.0) + RT-DETR species filter."""
 
     def __init__(
         self,
@@ -52,7 +91,7 @@ class AnimalPoseEstimator:
     ) -> None:
         self.backend = backend.lower()
         self.device = device
-        self.species_detector = None
+        self.species_detector: RTDETRPetDetector | None = None
 
         if self.backend == "rtmlib":
             try:
@@ -67,9 +106,7 @@ class AnimalPoseEstimator:
                 device=device,
             )
             if detect_species:
-                from ultralytics import YOLO
-
-                self.species_detector = YOLO("yolo11n.pt")
+                self.species_detector = RTDETRPetDetector(device=device)
         elif self.backend == "yolo":
             if not pose_model:
                 raise ValueError("--pose-model is required when --pose-backend=yolo")
@@ -89,17 +126,11 @@ class AnimalPoseEstimator:
         if keypoints is None or len(keypoints) == 0:
             return []
 
-        # Optional YOLO cat/dog detection to label each skeleton and filter out background junk
-        species_boxes: list[tuple[np.ndarray, str]] = []
-        if self.species_detector is not None:
-            sp_res = self.species_detector.predict(
-                img_bgr, classes=list(COCO_PET_CLASSES.keys()), conf=0.25, verbose=False
-            )
-            if sp_res and sp_res[0].boxes is not None and len(sp_res[0].boxes) > 0:
-                for b in sp_res[0].boxes:
-                    xyxy = b.xyxy[0].cpu().numpy().astype(np.float32)
-                    cls_name = COCO_PET_CLASSES.get(int(b.cls[0].item()), "pet")
-                    species_boxes.append((xyxy, cls_name))
+        species_boxes = (
+            self.species_detector.detect_pets(img_bgr, conf_thr=0.35)
+            if self.species_detector is not None
+            else []
+        )
 
         img_h, img_w = img_bgr.shape[:2]
         detections: list[PoseDetection] = []

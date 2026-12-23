@@ -102,7 +102,7 @@ def main() -> None:
         parser.error("Provide --clf-model models/posture_clf.joblib, or pass --skeleton-only to test keypoints.")
 
     bundle = joblib.load(args.clf_model) if args.clf_model else None
-    rtmlib_mode = args.rtmlib_mode or (bundle.get("rtmlib_mode", "performance") if bundle else "performance")
+    rtmlib_mode = args.rtmlib_mode or (bundle.get("rtmlib_mode", "balanced") if bundle else "balanced")
     estimator = AnimalPoseEstimator(
         backend=args.pose_backend,
         pose_model=args.pose_model,

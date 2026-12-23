@@ -157,7 +157,7 @@ def extract_dataset_features(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train posture classifier from 17 animal keypoints.")
     parser.add_argument("--pose-backend", choices=["rtmlib", "yolo"], default="rtmlib")
-    parser.add_argument("--rtmlib-mode", choices=["lightweight", "balanced", "performance"], default="performance")
+    parser.add_argument("--rtmlib-mode", choices=["lightweight", "balanced", "performance"], default="balanced")
     parser.add_argument("--pose-model", type=Path, default=None, help="Required only for --pose-backend yolo")
     parser.add_argument("--device", type=str, default="cpu", help="cpu or cuda")
     parser.add_argument("--data-dir", type=Path, required=True, help="Folder with posture class subfolders")
