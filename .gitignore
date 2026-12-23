@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Large datasets, outputs, and YOLO weights (keep code & tiny joblib model)
+data/
+outputs/
+runs/
+*.pt
+*.onnx
+*.zip
+*.tar
