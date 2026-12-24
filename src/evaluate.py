@@ -16,6 +16,7 @@ from pathlib import Path
 
 import cv2
 import joblib
+import numpy as np
 from sklearn.metrics import classification_report, confusion_matrix
 
 from .pose_backend import AnimalPoseEstimator
@@ -85,7 +86,8 @@ def main() -> None:
     mistakes: list[tuple[str, str, str, float]] = []
 
     for img_path, true_lbl in samples:
-        img = cv2.imread(str(img_path))
+        raw = np.fromfile(str(img_path), dtype=np.uint8)
+        img = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size > 0 else None
         if img is None:
             continue
         detections = estimator.predict(img)

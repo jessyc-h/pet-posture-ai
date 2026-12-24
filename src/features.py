@@ -243,13 +243,30 @@ def extract_image_features(
         front_mean_x = float(np.mean([kpts[i, 0] for i in front_paws]))
         back_mean_x = float(np.mean([kpts[i, 0] for i in back_paws]))
         stance_span_x = abs(front_mean_x - back_mean_x) / scale
+        # Bipedal (2-leg standing) cue: positive when front paws are raised well above back paws
+        front_mean_y = float(np.mean([kpts[i, 1] for i in front_paws]))
+        back_mean_y = float(np.mean([kpts[i, 1] for i in back_paws]))
+        front_vs_back_paw_dy = (back_mean_y - front_mean_y) / scale
     else:
         stance_span_x = 0.0
+        front_vs_back_paw_dy = 0.0
+
+    if front_paws and rear_anchor is not None:
+        front_mean_y = float(np.mean([kpts[i, 1] for i in front_paws]))
+        front_paw_above_hip = (float(rear_anchor[1]) - front_mean_y) / scale
+    else:
+        front_paw_above_hip = 0.0
+
+    if front_anchor is not None and rear_anchor is not None:
+        torso_verticality = abs(float(rear_anchor[1] - front_anchor[1])) / (torso_len + EPS)
+    else:
+        torso_verticality = 0.0
 
     geo_feats = [
         bbox_aspect,
         visible_ratio,
         torso_angle / 90.0,
+        torso_verticality,
         hip_shoulder_dy,
         shoulder_height,
         hip_height,
@@ -262,6 +279,8 @@ def extract_image_features(
         back_paw_dx,
         back_paw_dy,
         stance_span_x,
+        front_vs_back_paw_dy,
+        front_paw_above_hip,
     ]
 
     feature_vec = np.asarray(norm_feats + geo_feats, dtype=np.float32)

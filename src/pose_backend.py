@@ -46,7 +46,7 @@ class RTDETRPetDetector:
         self.model = AutoModelForObjectDetection.from_pretrained(model_id).to(device)
         self.model.eval()
 
-    def detect_pets(self, img_bgr: np.ndarray, conf_thr: float = 0.35) -> list[tuple[np.ndarray, str]]:
+    def detect_pets(self, img_bgr: np.ndarray, conf_thr: float = 0.35) -> list[tuple[np.ndarray, str, float]]:
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(img_rgb)
         inputs = self.processor(images=pil_img, return_tensors="pt").to(self.device)
@@ -59,13 +59,13 @@ class RTDETRPetDetector:
             outputs, target_sizes=target_sizes, threshold=conf_thr
         )[0]
 
-        pets: list[tuple[np.ndarray, str]] = []
+        pets: list[tuple[np.ndarray, str, float]] = []
         id2label = self.model.config.id2label
-        for label_t, box_t in zip(results["labels"], results["boxes"]):
+        for score_t, label_t, box_t in zip(results["scores"], results["labels"], results["boxes"]):
             label = str(id2label[int(label_t.item())]).lower()
             if label in PET_LABELS:
                 xyxy = box_t.detach().cpu().numpy().astype(np.float32)
-                pets.append((xyxy, label))
+                pets.append((xyxy, label, float(score_t.item())))
         return pets
 
 
@@ -76,6 +76,7 @@ class PoseDetection:
     species: str            # 'cat', 'dog', or 'pet'
     det_conf: float
     img_shape: tuple[int, int] = (0, 0)  # (height, width)
+    species_conf: float = 0.0
 
 
 class AnimalPoseEstimator:
@@ -149,14 +150,16 @@ class AnimalPoseEstimator:
                 bbox = np.asarray([0.0, 0.0, float(img_w), float(img_h)], dtype=np.float32)
 
             species = "pet"
+            species_conf = 0.0
             if self.species_detector is not None:
-                best_iou = 0.15
+                best_score = 0.0
                 matched = False
-                for sp_box, sp_name in species_boxes:
+                for sp_box, sp_name, sp_conf in species_boxes:
                     iou = _box_iou(bbox, sp_box)
-                    if iou > best_iou:
-                        best_iou = iou
+                    if iou > 0.15 and (iou * sp_conf) > best_score:
+                        best_score = iou * sp_conf
                         species = sp_name
+                        species_conf = sp_conf
                         matched = True
                 # Drop non-cat/dog background false positives (e.g. car wheels, furniture)
                 if not matched:
@@ -169,6 +172,7 @@ class AnimalPoseEstimator:
                     species=species,
                     det_conf=float(np.mean(ksc)),
                     img_shape=(img_h, img_w),
+                    species_conf=species_conf,
                 )
             )
         return detections

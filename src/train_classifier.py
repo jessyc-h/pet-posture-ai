@@ -23,6 +23,7 @@ from pathlib import Path
 import cv2
 import joblib
 import numpy as np
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report, confusion_matrix
@@ -35,13 +36,24 @@ from .pose_backend import AnimalPoseEstimator
 from .visual_features import DINOv2Extractor
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+VISUAL_SCALE = 5.0  # Balances 384-dim L2-normed DINOv2 (~5.0 norm) against ~71-dim keypoints (~8.4 norm)
 
 
-def build_classifier(model_type: str):
+def build_classifier(model_type: str, kpt_dim: int, use_visual: bool):
     if model_type == "lr":
+        # Standardize only keypoint dims; DINOv2 dims are already L2-normalized and pre-weighted
+        if use_visual:
+            prep = ColumnTransformer(
+                [
+                    ("kpt", StandardScaler(), slice(0, kpt_dim)),
+                    ("vis", "passthrough", slice(kpt_dim, None)),
+                ]
+            )
+        else:
+            prep = StandardScaler()
         return Pipeline(
             [
-                ("scaler", StandardScaler()),
+                ("prep", prep),
                 (
                     "clf",
                     LogisticRegression(
@@ -86,6 +98,11 @@ def build_classifier(model_type: str):
     )
 
 
+def _imread_unicode(path: Path) -> np.ndarray | None:
+    data = np.fromfile(str(path), dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size > 0 else None
+
+
 def extract_dataset_features(
     estimator: AnimalPoseEstimator,
     data_dir: Path,
@@ -117,7 +134,7 @@ def extract_dataset_features(
         kept = 0
         skipped_closeup = 0
         for img_path in img_paths:
-            img_bgr = cv2.imread(str(img_path))
+            img_bgr = _imread_unicode(img_path)
             if img_bgr is None:
                 continue
 
@@ -135,7 +152,11 @@ def extract_dataset_features(
             if meta["visible_count"] < min_visible_kpts:
                 continue
 
-            vis_emb = visual_extractor.extract(img_bgr, best.bbox_xyxy, flip=False) if visual_extractor else None
+            vis_emb = (
+                visual_extractor.extract(img_bgr, best.bbox_xyxy, flip=False) * VISUAL_SCALE
+                if visual_extractor
+                else None
+            )
             full_feat = np.concatenate([feat, vis_emb], axis=0) if vis_emb is not None else feat
 
             gid = sample_group_id
@@ -149,7 +170,11 @@ def extract_dataset_features(
                 # 1) Horizontally flipped mirror sample (keeps left/right symmetry)
                 fkpts, fbbox = flip_keypoints_horizontal(best.keypoints, best.bbox_xyxy, img_w)
                 ff, _ = extract_image_features(fkpts, bbox_xyxy=fbbox, conf_thr=conf_thr)
-                fvis = visual_extractor.extract(img_bgr, best.bbox_xyxy, flip=True) if visual_extractor else None
+                fvis = (
+                    visual_extractor.extract(img_bgr, best.bbox_xyxy, flip=True) * VISUAL_SCALE
+                    if visual_extractor
+                    else None
+                )
                 X.append(np.concatenate([ff, fvis], axis=0) if fvis is not None else ff)
                 y.append(class_idx)
                 groups.append(gid)
@@ -223,7 +248,9 @@ def main() -> None:
     remap = {orig: new for new, orig in enumerate(unique_labels)}
     y_mapped = np.asarray([remap[int(v)] for v in y], dtype=np.int64)
 
-    clf = build_classifier(args.model_type)
+    use_visual = not args.no_visual
+    kpt_dim = X.shape[1] - 384 if use_visual else X.shape[1]
+    clf = build_classifier(args.model_type, kpt_dim=kpt_dim, use_visual=use_visual)
     # Count unique original images per class for honest group-stratified CV
     orig_per_class = [len(set(groups[y_mapped == c].tolist())) for c in range(len(label_names))]
     n_splits = min(5, min(orig_per_class))
@@ -257,8 +284,9 @@ def main() -> None:
         "unknown_prob_thr": args.unknown_prob_thr,
         "pose_backend": args.pose_backend,
         "rtmlib_mode": args.rtmlib_mode,
-        "use_visual": not args.no_visual,
-        "visual_model_id": args.visual_model if not args.no_visual else None,
+        "use_visual": use_visual,
+        "visual_model_id": args.visual_model if use_visual else None,
+        "visual_scale": VISUAL_SCALE if use_visual else 1.0,
     }
     joblib.dump(bundle, args.out_model)
     print(f"\n[OK] Saved Hybrid posture classifier bundle to {args.out_model}")

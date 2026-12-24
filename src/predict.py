@@ -47,7 +47,8 @@ def predict_posture(
     if bundle.get("use_visual", False):
         if visual_extractor is None or img_bgr is None:
             raise ValueError("Hybrid model requires img_bgr and visual_extractor.")
-        vis_emb = visual_extractor.extract(img_bgr, bbox_xyxy, flip=False)
+        vis_scale = float(bundle.get("visual_scale", 1.0))
+        vis_emb = visual_extractor.extract(img_bgr, bbox_xyxy, flip=False) * vis_scale
         feat = np.concatenate([feat, vis_emb], axis=0)
 
     clf = bundle["classifier"]
@@ -133,7 +134,8 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     for img_path in sources:
-        img = cv2.imread(str(img_path))
+        raw = np.fromfile(str(img_path), dtype=np.uint8)
+        img = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size > 0 else None
         if img is None:
             continue
         detections = estimator.predict(img)

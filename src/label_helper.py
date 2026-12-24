@@ -16,6 +16,7 @@ import shutil
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 KEY_MAP = {
@@ -24,6 +25,7 @@ KEY_MAP = {
     ord("3"): "lying",
     ord("4"): "walking",
     ord("5"): "scratching",
+    ord("6"): "standing_2legs",
 }
 
 
@@ -58,11 +60,12 @@ def main() -> None:
         print(f"No new images to sort in {args.source}")
         return
 
-    print(f"Found {len(images)} unsorted images. Press 1-5 to sort, 's' to skip, 'q' to quit.")
-    win_name = "Pet Posture Sorter (1:sit 2:stand 3:lie 4:walk 5:scratch | s:skip q:quit)"
+    print(f"Found {len(images)} unsorted images. Press 1-6 to sort, 's' to skip, 'q' to quit.")
+    win_name = "Pet Posture Sorter (1:sit 2:stand 3:lie 4:walk 5:scratch 6:2legs | s:skip q:quit)"
 
     for idx, img_path in enumerate(images, start=1):
-        img = cv2.imread(str(img_path))
+        raw = np.fromfile(str(img_path), dtype=np.uint8)
+        img = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size > 0 else None
         if img is None:
             continue
 
